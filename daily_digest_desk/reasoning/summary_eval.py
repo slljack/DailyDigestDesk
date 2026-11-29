@@ -50,7 +50,7 @@ from daily_digest_desk.ingestion.edgar_text import MAX_CHARS, fetch_filing_docum
 from daily_digest_desk.models import Event
 from daily_digest_desk.reasoning.summarize import (
     EFFORT, MODEL, PROMPT_VERSION, KeyNumber, SummaryError, _normalize, check_summary, dollars, filed_date,
-    summarize_checked,
+    summarize_checked, unit_warnings,
 )
 
 EVAL_DIR = Path(__file__).resolve().parents[2] / "evals" / "summaries"
@@ -308,6 +308,9 @@ def run_eval(
                 counting.answers[0].model_dump()
                 if counting.calls > 1 and counting.answers[0] is not None else None
             ),
+            # A bare amount in a filing that states its unit: maybe a real mistake,
+            # maybe a real dollar amount. Recorded to measure which, not checked.
+            "unit_warnings": unit_warnings(summary, documents),
             "words": len(summary.summary.split()),
             "key_number_count": len(summary.key_numbers),
             "bare_quotes": sum(is_bare_quote(k) for k in summary.key_numbers),
@@ -400,6 +403,10 @@ def _sheet_section(row: dict, case: Case | None) -> str:
     for problem in row.get("first_try_problems", []):
         parts.append(f"*First try failed:* {_one_line(problem)}")
     if row.get("first_try_problems"):
+        parts.append("")
+    for warning in row.get("unit_warnings", []):  # rows from before Nov 28, 2026 have none
+        parts.append(f"*Unit warning:* {_one_line(warning)}")
+    if row.get("unit_warnings"):
         parts.append("")
     parts += ["**Marks**", ""]
     parts += [f"- {key}: " for key, _ in CHECKS]

@@ -279,6 +279,17 @@ def test_no_retry_means_no_first_try_problems(tmp_path):
     [row] = lines(tmp_path / "results.jsonl")
     assert row["first_try_problems"] == []
     assert row["rejected_answer"] is None
+    assert row["unit_warnings"] == []  # DOCS states no unit
+
+
+def test_a_bare_amount_in_a_filing_in_thousands_is_recorded(tmp_path):
+    docs = {"EX-99.1": "BALANCE SHEETS (in thousands, except par value). Fees were $10,000."}
+    fees = KeyNumber(number="$10,000", quote="Fees were $10,000.", source="EX-99.1")
+    client = FakeClient(answer(parsed_output=summary("Fees were $10,000.", [fees])))
+    run_eval([case("a")], tmp_path, client, load=lambda c: (event(), list(docs.items())))
+    [row] = lines(tmp_path / "results.jsonl")
+    assert row["calls"] == 1  # a warning, not a check: no retry
+    assert row["unit_warnings"] == ["summary: '$10,000' has no unit, and the filing states amounts in thousands"]
 
 
 def test_a_summary_that_fails_goes_to_errors_with_its_cost(tmp_path):
@@ -453,6 +464,15 @@ def test_the_cases_note_and_a_retry_are_shown(tmp_path):
     assert "*Look for:* Check every date." in section
     assert "*First try failed:* 8-K: quote not found: 'x'" in section
     assert "2 calls" in section
+    assert "Unit warning" not in section  # a row from before unit warnings has none
+
+
+def test_a_unit_warning_is_shown(tmp_path):
+    warning = "summary: '$116,250' has no unit, and the filing states amounts in thousands"
+    write_results(tmp_path, result_row("a", unit_warnings=[warning]))
+    write_sheet([case("a")], tmp_path)
+    section = sections((tmp_path / "grading.md").read_text(encoding="utf-8"))["a"]
+    assert f"*Unit warning:* {warning}" in section
 
 
 def test_model_text_cannot_pass_for_a_heading_or_a_mark(tmp_path):
