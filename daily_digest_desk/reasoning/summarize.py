@@ -445,6 +445,41 @@ def _bare_amounts(text: str) -> list[tuple[str, Decimal]]:
     return found
 
 
+# How a filing states its unit: "(in thousands, except par value)", "($ in
+# millions)", "(in millions of U.S. dollars)", "shares, which are reflected in
+# thousands". Only after "in": "tens of thousands of users" states no unit.
+_UNIT_STATED = re.compile(r"\bin\s+(thousands|millions|billions)\b", re.IGNORECASE)
+
+
+def _stated_units(documents: dict[str, str]) -> set[str]:
+    """The units the documents say their amounts are in, anywhere in them.
+    Example: {"millions", "thousands"} for Apple's release, which gives dollars
+    in millions and shares in thousands."""
+    return {m.group(1).lower() for text in documents.values() for m in _UNIT_STATED.finditer(text)}
+
+
+def unit_warnings(summary: Summary, documents: dict[str, str]) -> list[str]:
+    """Bare amounts (_bare_amounts) in the summary sentences and bullets, when the
+    filing says somewhere that its amounts are in thousands, millions or billions:
+    "$116,250" from a release whose tables are "in thousands".
+
+    A warning, not a check: a filing in thousands still has real dollar amounts
+    ("a $10,000 fee"), and failing those would retry a summary that was right.
+    Recorded in the eval, to measure how often a warning is a real mistake.
+    """
+    units = _stated_units(documents)
+    if not units:
+        return []
+    stated = " and ".join(sorted(units))
+    texts = [("summary", summary.summary)]
+    texts += [(f"bullet {i}", change) for i, change in enumerate(summary.changes, start=1)]
+    return [
+        f"{where}: {written!r} has no unit, and the filing states amounts in {stated}"
+        for where, text in texts
+        for written, _ in _bare_amounts(text)
+    ]
+
+
 # A space just inside a symbol a table keeps in its own cell: after "$" or "(",
 # before ")" or "%". A filing's HTML often puts "$", ")" and "%" in cells of their
 # own, so the text has "$ (112,965 )" where a reader sees "$(112,965)" (Nov 26, 2026:

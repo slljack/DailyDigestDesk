@@ -959,3 +959,49 @@ def test_not_a_bare_amount(text):
 def test_a_bare_amount_has_its_value():
     from daily_digest_desk.reasoning.summarize import _bare_amounts
     assert _bare_amounts("proceeds were $4,293.7") == [("$4,293.7", Decimal("4293.7"))]
+
+
+# --- unit warnings: a bare amount in a filing that states its unit ------------------
+
+@pytest.mark.parametrize("text, units", [
+    ("CONSOLIDATED BALANCE SHEETS (in thousands, except par value)", {"thousands"}),  # CLSK
+    ("Revenue ($ in millions) As reported", {"millions"}),  # MSFT
+    ("2025 2026 -in millions of U.S. dollars -%", {"millions"}),  # NBIS
+    ("GAAP ($ In Billions, except earnings per share)", {"billions"}),  # NVDA, any case
+    # Apple: dollars in millions, shares in thousands.
+    ("(In millions, except number of shares, which are reflected in thousands)", {"millions", "thousands"}),
+    ("tens of thousands of users and millions of downloads", set()),  # no unit stated
+])
+def test_the_units_a_filing_states(text, units):
+    from daily_digest_desk.reasoning.summarize import _stated_units
+    assert _stated_units({"EX-99.1": text}) == units
+
+
+def test_a_bare_amount_in_a_filing_in_thousands_is_warned_wherever_it_is():
+    from daily_digest_desk.reasoning.summarize import unit_warnings
+    # The unit is in one document, the amount's quote in another: the filing counts.
+    docs = {"8-K": "a loss of $116,250", "EX-99.1": "BALANCE SHEETS (in thousands, except par value)"}
+    s = Summary(summary="The loss on bitcoin was $116,250.", key_numbers=[],
+                changes=["Revenue rose 12%.", "Fees were $10,000."])
+    assert unit_warnings(s, docs) == [
+        "summary: '$116,250' has no unit, and the filing states amounts in thousands",
+        # A warning, not a check: this one may be a real fee in dollars.
+        "bullet 2: '$10,000' has no unit, and the filing states amounts in thousands",
+    ]
+
+
+def test_no_warning_when_the_unit_is_written_or_the_filing_states_none():
+    from daily_digest_desk.reasoning.summarize import unit_warnings
+    in_thousands = {"EX-99.1": "(in thousands)"}
+    written = Summary(summary="The loss was $116,250 thousand.", key_numbers=[])
+    assert unit_warnings(written, in_thousands) == []
+    bare = Summary(summary="It has $1,150,000 of notes.", key_numbers=[])
+    assert unit_warnings(bare, {"S-3ASR": "tens of thousands of holders"}) == []  # the shelf: XBRL's job
+
+
+def test_a_warning_names_every_unit_the_filing_states():
+    from daily_digest_desk.reasoning.summarize import unit_warnings
+    docs = {"EX-99.1": "(In millions, except number of shares, which are reflected in thousands)"}
+    s = Summary(summary="It paid $3,859.", key_numbers=[])
+    assert unit_warnings(s, docs) == [
+        "summary: '$3,859' has no unit, and the filing states amounts in millions and thousands"]
