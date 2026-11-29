@@ -914,3 +914,48 @@ def test_the_prompt_names_the_note_trimming_adds():
     prompt = " ".join(summarize_module.SYSTEM_PROMPT.split())
     assert f'ends with "{CUT_NOTE}"' in prompt
     assert trim_documents([("8-K", "abcdef")], max_chars=3)["8-K"].endswith(CUT_NOTE)
+
+
+# --- bare amounts: "$" amounts in full digits with no unit ---------------------------
+
+def _bare(text):
+    from daily_digest_desk.reasoning.summarize import _bare_amounts
+    return [written for written, _ in _bare_amounts(text)]
+
+
+@pytest.mark.parametrize("text, bare", [
+    # CleanSpark's S-3ASR: its 10-K tags these as $1,150,000,000 and $650,000,000.
+    ("we have outstanding $1,150,000 aggregate principal amount of 0% convertible senior "
+     "notes due 2032 and $650,000 aggregate principal amount", ["$1,150,000", "$650,000"]),
+    # NBIS 6-K: in millions, said only in a header pages above.
+    ("the net proceeds to the Company from the sale of March 2026 Notes were $4,293.7.", ["$4,293.7"]),
+    # CleanSpark's release: in thousands, said in its tables.
+    ("totaled a loss of $116,250 and a gain of $268,651", ["$116,250", "$268,651"]),
+    # Real dollar amounts are found too: judging them is the later checks' job.
+    ("total expenses for the offering will be approximately $150,000.", ["$150,000"]),
+    ("a filing fee not to exceed $10,000 in the aggregate", ["$10,000"]),
+    ("notes of $ 1,150,000", ["$1,150,000"]),  # a table's "$" in its own cell
+    ("exactly $1,000 in fees", ["$1,000"]),  # BARE_MIN itself counts
+])
+def test_a_bare_amount_is_found(text, bare):
+    assert _bare(text) == bare
+
+
+@pytest.mark.parametrize("text", [
+    "a loss of $116,250 thousand",  # a scale word: the model wrote the unit
+    "$4.2 billion of notes and $981M of loans",
+    "diluted EPS of $2.10 and a price of $45.16; $999 in fees",  # under BARE_MIN
+    "1,150,000 shares and 718,324 shares",  # not a dollar amount
+    # Per-unit amounts, from NBIS's and CleanSpark's notes:
+    "at an initial conversion rate of 3.1902 shares per $1,000 original principal amount",
+    "52.1832 shares of common stock per one thousand dollars ($1,000) of principal amount",
+    "accrete to 110% of their original principal (i.e., $1,100 for every $1,000 issued)",
+    "accrete to 125% of their original principal (i.e., $1,250 for every $1,000 issued)",
+])
+def test_not_a_bare_amount(text):
+    assert _bare(text) == []
+
+
+def test_a_bare_amount_has_its_value():
+    from daily_digest_desk.reasoning.summarize import _bare_amounts
+    assert _bare_amounts("proceeds were $4,293.7") == [("$4,293.7", Decimal("4293.7"))]

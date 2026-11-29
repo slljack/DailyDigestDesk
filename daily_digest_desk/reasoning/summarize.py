@@ -411,6 +411,40 @@ def _scale_problems(where: str, text: str, quotes: list[str]) -> list[str]:
     ]
 
 
+# A bare amount: a dollar amount in full digits with no unit, which a filing may
+# mean in thousands or millions without saying so. CleanSpark's S-3ASR (Nov 24,
+# 2026) wrote "$1,150,000 aggregate principal amount" of notes its 10-K tags as
+# $1,150,000,000. The quote matches, so the other checks pass it. Finding these is
+# the first step: what makes one suspicious (a document's "in thousands", a tagged
+# fact 1,000 times bigger) is for the checks that use them.
+BARE_MIN = Decimal(1000)  # below this, a "$" amount is a price or a fee, not a total
+# A per-unit amount is small for real: "per $1,000 principal amount", "$1,100 for
+# every $1,000 issued", "per one thousand dollars ($1,000)".
+_PER_BEFORE = re.compile(r"\b(?:per|every|each)\b(?:\W+\w+){0,3}\W*$", re.IGNORECASE)
+_FOR_EVERY_AFTER = re.compile(r"\s*for (?:every|each)\b", re.IGNORECASE)
+
+
+def _bare_amounts(text: str) -> list[tuple[str, Decimal]]:
+    """Each bare amount in `text`, as written and as a value: a "$" amount of at
+    least BARE_MIN with no scale word, not a per-unit amount.
+
+    Example: _bare_amounts("notes of $1,150,000, $116,250 thousand, $2.10 a share,
+    and $1,100 for every $1,000") gives [("$1,150,000", 1150000)].
+    """
+    found = []
+    # _number_forms finds the same numbers in the same order as _NUMBER does.
+    for m, (written, values) in zip(_NUMBER.finditer(text), _number_forms(text)):
+        before, after = text[:m.start()], text[m.end():]
+        if len(values) > 1 or not before.rstrip().endswith("$"):
+            continue  # it has a scale word, or it isn't a dollar amount
+        if _PER_BEFORE.search(before) or _FOR_EVERY_AFTER.match(after):
+            continue  # a per-unit amount
+        (value,) = values
+        if value >= BARE_MIN:
+            found.append((f"${written}", value))
+    return found
+
+
 # A space just inside a symbol a table keeps in its own cell: after "$" or "(",
 # before ")" or "%". A filing's HTML often puts "$", ")" and "%" in cells of their
 # own, so the text has "$ (112,965 )" where a reader sees "$(112,965)" (Nov 26, 2026:
