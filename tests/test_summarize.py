@@ -961,6 +961,270 @@ def test_a_bare_amount_has_its_value():
     assert _bare_amounts("proceeds were $4,293.7") == [("$4,293.7", Decimal("4293.7"))]
 
 
+# --- unit verdict: a bare amount against the numbers its company tagged --------------
+
+@pytest.mark.parametrize("amount, tagged, verdict, scale", [
+    # Apple's $2 billion is tagged as written.
+    ("2000000000", {"2000000000", "1000000000"}, "confirmed", None),
+    # CleanSpark's shelf: "$1,150,000" of notes, its 10-K tags 1,150,000,000.
+    ("1150000", {"1150000000", "650000000"}, "scaled", 1000),
+    # In millions: NBIS's "$4,293.7" would be 4,293,700,000 tagged.
+    ("4293.7", {"4293700000"}, "scaled", 1_000_000),
+    ("1150", {"1150000", "1150000000"}, "scaled", 1000),  # both: thousands, the more common
+    # A new deal the report came before: HUT's $58,326,600.
+    ("58326600", {"1150000000"}, "untagged", None),
+    ("58326600", set(), "untagged", None),  # a report with no numbers
+    ("116250", {"116249000", "11625000"}, "untagged", None),  # near or 100x isn't a match
+    # Both as written and 1,000 times: the amount as written wins.
+    ("650000", {"650000", "650000000"}, "confirmed", None),
+])
+def test_unit_verdict(amount, tagged, verdict, scale):
+    from daily_digest_desk.reasoning.summarize import unit_verdict
+    assert unit_verdict(Decimal(amount), {Decimal(v) for v in tagged}) == (verdict, scale)
+
+
+def test_a_round_amount_can_be_scaled_by_coincidence():
+    # A known false alarm: AAOI's real $30,000 fee times 1,000 is its $30,000,000
+    # credit line (LineOfCreditFacilityMaximumBorrowingCapacity). The retry note
+    # names 30,000,000, so the model can see in the filing it's a different thing.
+    from daily_digest_desk.reasoning.summarize import unit_verdict
+    assert unit_verdict(Decimal("30000"), {Decimal("30000000")}) == ("scaled", 1000)
+
+
+# --- unit suspects: every bare amount the model wrote, with its verdict ---------------
+
+SHELF_QUOTE = ("we have outstanding $1,150,000 aggregate principal amount of 0% convertible "
+               "senior notes due 2032 and $650,000 aggregate principal amount")
+SHELF_TAGGED = {Decimal("1150000000"), Decimal("650000000")}
+
+
+def suspect(place, index, written, verdict, scale=None):
+    """A Suspect, its value read from how it's written: "$1,150,000" is 1150000."""
+    from daily_digest_desk.reasoning.summarize import Suspect
+    return Suspect(place, index, written, Decimal(written.strip("$").replace(",", "")), verdict, scale)
+
+
+def test_the_shelf_mistake_is_found_in_its_bullet_and_key_number_not_its_quote():
+    from daily_digest_desk.reasoning.summarize import unit_suspects
+    # The live v4 summary of CleanSpark's S-3ASR, shortened.
+    s = Summary(
+        summary="CleanSpark registered shares for resale.",
+        key_numbers=[KeyNumber(number="$1,150,000", quote=SHELF_QUOTE, source="S-3ASR")],
+        changes=["The company lists $1,150,000 of 0% convertible notes due 2032 and "
+                 "$650,000 of 0% convertible notes due 2030."],
+    )
+    # The quote has both amounts too, but it's the filing's words: not a suspect.
+    assert unit_suspects(s, SHELF_TAGGED) == [
+        suspect("bullet", 0, "$1,150,000", "scaled", 1000),
+        suspect("bullet", 0, "$650,000", "scaled", 1000),
+        suspect("key number", 0, "$1,150,000", "scaled", 1000),
+    ]
+
+
+def test_every_place_and_every_verdict_is_kept():
+    from daily_digest_desk.reasoning.summarize import unit_suspects
+    s = Summary(
+        summary="The loss on bitcoin was $116,250.",
+        key_numbers=[REVENUE, KeyNumber(number="$2,000,000,000", quote="$2,000,000,000 of notes", source="8-K")],
+        changes=["Revenue rose 12%.", "It agreed to buy a site for $58,326,600."],
+    )
+    tagged = {Decimal("116250000"), Decimal("2000000000")}
+    assert unit_suspects(s, tagged) == [
+        suspect("summary", 0, "$116,250", "scaled", 1000),
+        suspect("bullet", 1, "$58,326,600", "untagged"),  # index in summary.changes
+        suspect("key number", 1, "$2,000,000,000", "confirmed"),  # kept: the eval counts it
+    ]
+
+
+def test_no_suspects_when_every_amount_has_its_unit():
+    from daily_digest_desk.reasoning.summarize import unit_suspects
+    s = Summary(
+        summary="The loss was $116,250 thousand.",
+        key_numbers=[KeyNumber(number="$1.15 billion", quote=SHELF_QUOTE, source="S-3ASR")],
+        changes=["Notes of $1.15 billion and $650 million.", "EPS was $2.10."],
+    )
+    assert unit_suspects(s, SHELF_TAGGED) == []
+
+
+# --- unit problems: what the retry note says about each "scaled" amount ---------------
+
+def test_a_scaled_amount_is_a_problem_wherever_it_is():
+    from daily_digest_desk.reasoning.summarize import unit_problems
+    problems = unit_problems([
+        suspect("summary", 0, "$4,293.7", "scaled", 1_000_000),
+        suspect("bullet", 1, "$1,150,000", "scaled", 1000),
+        suspect("key number", 0, "$650,000", "scaled", 1000),
+        suspect("bullet", 0, "$58,326,600", "untagged"),  # no problem: no evidence it's wrong
+        suspect("summary", 0, "$2,000,000,000", "confirmed"),
+    ])
+    assert problems == [
+        "summary: '$4,293.7' looks like an amount in millions: the company's latest annual or "
+        "quarterly report has 4,293,700,000. If it is, write the unit after the same digits "
+        "('$4,293.7 million'); if not, or if unsure, leave it out.",
+        # Counted from 1, as check_summary's problems are: bullet 2 is index 1.
+        "bullet 2: '$1,150,000' looks like an amount in thousands: the company's latest annual or "
+        "quarterly report has 1,150,000,000. If it is, write the unit after the same digits "
+        "('$1,150,000 thousand'); if not, or if unsure, leave it out.",
+        "key number 1: '$650,000' looks like an amount in thousands: the company's latest annual or "
+        "quarterly report has 650,000,000. If it is, write the unit after the same digits "
+        "('$650,000 thousand'); if not, or if unsure, leave it out.",
+    ]
+
+
+def test_the_fix_the_note_asks_for_passes_both_checks():
+    # Following the note: "$1,150,000 thousand" still matches the filing's quote,
+    # and has its unit, so it's no longer a suspect. "$1.15 billion" fails the quote.
+    from daily_digest_desk.reasoning.summarize import unit_suspects
+    docs = {"S-3ASR": SHELF_QUOTE}
+    fixed = Summary(summary="It has $1,150,000 thousand of notes due 2032.",
+                    key_numbers=[KeyNumber(number="$1,150,000 thousand", quote=SHELF_QUOTE, source="S-3ASR")])
+    assert check_summary(fixed, docs) == []
+    assert unit_suspects(fixed, SHELF_TAGGED) == []
+    billions = Summary(summary="It has $1.15 billion of notes due 2032.",
+                       key_numbers=[KeyNumber(number="$1.15 billion", quote=SHELF_QUOTE, source="S-3ASR")])
+    assert check_summary(billions, docs) != []
+
+
+# --- the unit check in summarize_checked: a retry for "scaled", then it passes --------
+
+SHELF_DOCS = {"S-3ASR": SHELF_QUOTE}
+SHELF_BARE = summary("CleanSpark has $1,150,000 of notes due 2032.",
+                     [KeyNumber(number="$1,150,000", quote=SHELF_QUOTE, source="S-3ASR")])
+SHELF_FIXED = summary("CleanSpark has $1,150,000 thousand of notes due 2032.",
+                      [KeyNumber(number="$1,150,000 thousand", quote=SHELF_QUOTE, source="S-3ASR")])
+
+
+def shelf_event():
+    return Event(
+        id="edgar:0001193125-26-476100", source="edgar", kind="S-3ASR", ticker="CLSK",
+        occurred_at=datetime(2026, 11, 25, 2, 0, tzinfo=timezone.utc),  # 9pm Nov 24 in New York
+        title="CLSK S-3ASR", url="https://www.sec.gov/",
+    )
+
+
+@pytest.fixture
+def tagged(monkeypatch):
+    """CleanSpark's tagged numbers, in place of SEC; `tagged.asked` records each lookup."""
+    asked = []
+
+    def tagged_values(ticker, filed):
+        asked.append((ticker, filed))
+        return tagged.values
+
+    tagged = SimpleNamespace(values=SHELF_TAGGED, asked=asked)
+    monkeypatch.setattr(summarize_module, "tagged_values", tagged_values)
+    return tagged
+
+
+def test_a_scaled_amount_is_retried_with_the_tagged_number(tagged):
+    client = FakeClient(answer(parsed_output=SHELF_BARE), answer(parsed_output=SHELF_FIXED))
+    result = summarize_checked(shelf_event(), SHELF_DOCS, client)
+    assert result.summary == SHELF_FIXED and len(client.calls) == 2
+    retry = client.calls[1]["messages"][0]["content"]
+    assert "summary: '$1,150,000' looks like an amount in thousands" in retry
+    assert "key number 1: '$1,150,000' looks like an amount in thousands" in retry
+    assert "report has 1,150,000,000" in retry
+    # The company's numbers as of the filing's New York date (Nov 25 in UTC): once,
+    # since the fixed answer has no bare amount left to look up.
+    assert tagged.asked == [("CLSK", date(2026, 11, 24))]
+
+
+def test_still_scaled_after_the_retry_passes_with_a_warning(tagged, caplog):
+    client = FakeClient(answer(parsed_output=SHELF_BARE), answer(parsed_output=SHELF_BARE))
+    result = summarize_checked(shelf_event(), SHELF_DOCS, client)
+    assert result.summary == SHELF_BARE and len(client.calls) == 2  # no third call
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert warnings == [
+        "edgar:0001193125-26-476100 summary: '$1,150,000' still looks like an amount in thousands "
+        "after the retry (its latest annual or quarterly report has 1,150,000,000); passed",
+        "edgar:0001193125-26-476100 key number 1: '$1,150,000' still looks like an amount in thousands "
+        "after the retry (its latest annual or quarterly report has 1,150,000,000); passed",
+    ]
+
+
+def test_a_summary_with_no_bare_amount_costs_no_trip_to_sec(tagged):
+    client = FakeClient(answer(parsed_output=summary()))  # "$57.0 billion": has its unit
+    summarize_checked(event(), DOCS, client)
+    assert tagged.asked == []
+
+
+@pytest.mark.parametrize("values", [
+    None,  # couldn't check: tagged_values has logged why
+    {Decimal("1150000")},  # confirmed: tagged as written
+    {Decimal("650000000")},  # untagged: a new deal, most likely
+])
+def test_no_retry_unless_scaled(tagged, values):
+    tagged.values = values
+    client = FakeClient(answer(parsed_output=SHELF_BARE))
+    assert summarize_checked(shelf_event(), SHELF_DOCS, client).summary == SHELF_BARE
+    assert len(client.calls) == 1
+
+
+def test_couldnt_check_isnt_logged_as_untagged(tagged, caplog):
+    # None means "couldn't check" (tagged_values logged why), not "isn't in the 10-K".
+    tagged.values = None
+    caplog.set_level("INFO")
+    summarize_checked(shelf_event(), SHELF_DOCS, FakeClient(answer(parsed_output=SHELF_BARE)))
+    assert caplog.records == []
+
+
+def test_untagged_is_logged_as_info_not_a_warning(tagged, caplog):
+    tagged.values = set()
+    caplog.set_level("INFO")
+    summarize_checked(shelf_event(), SHELF_DOCS, FakeClient(answer(parsed_output=SHELF_BARE)))
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ("INFO", "edgar:0001193125-26-476100 summary: '$1,150,000' isn't in its company's latest annual or quarterly report"),
+        ("INFO", "edgar:0001193125-26-476100 key number 1: '$1,150,000' isn't in its company's latest annual or quarterly report"),
+    ]
+
+
+SHELF_UNQUOTED = summary("CleanSpark has $1,150,000 thousand of notes due 2033.",  # 2033: in no quote
+                         [KeyNumber(number="$1,150,000 thousand", quote=SHELF_QUOTE, source="S-3ASR")])
+
+
+def test_a_failed_retry_for_a_unit_only_keeps_the_first_answer(tagged, caplog):
+    # The first answer passed every check; only its "$1,150,000" was "scaled".
+    client = FakeClient(
+        answer(parsed_output=SHELF_BARE, input_tokens=100, output_tokens=7),
+        answer(parsed_output=SHELF_UNQUOTED, input_tokens=200, output_tokens=9),
+    )
+    result = summarize_checked(shelf_event(), SHELF_DOCS, client)
+    assert result == SummaryResult(SHELF_BARE, "claude-opus-5-5", 300, 16)  # both calls paid
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert warnings[0] == ("edgar:0001193125-26-476100: the retry for a unit failed "
+                           "(summary: '2033' is not in any quote); kept the first answer")
+    assert "'$1,150,000' still looks like an amount in thousands" in warnings[1]
+
+
+def test_a_refused_retry_for_a_unit_only_keeps_the_first_answer(tagged):
+    client = FakeClient(
+        answer(parsed_output=SHELF_BARE, input_tokens=100, output_tokens=7),
+        answer(stop_reason="refusal", input_tokens=200, output_tokens=9),
+    )
+    result = summarize_checked(shelf_event(), SHELF_DOCS, client)
+    assert result == SummaryResult(SHELF_BARE, "claude-opus-5-5", 300, 16)
+
+
+def test_a_failed_retry_still_fails_when_the_first_answer_failed_a_check_too(tagged):
+    # Its "$1,150,000" was "scaled" and its 2033 in no quote: nothing to fall back on.
+    both = summary("CleanSpark has $1,150,000 of notes due 2033.",
+                   [KeyNumber(number="$1,150,000", quote=SHELF_QUOTE, source="S-3ASR")])
+    client = FakeClient(answer(parsed_output=both), answer(parsed_output=SHELF_UNQUOTED))
+    with pytest.raises(SummaryError, match="failed its checks twice"):
+        summarize_checked(shelf_event(), SHELF_DOCS, client)
+    client = FakeClient(answer(parsed_output=both), answer(stop_reason="refusal"))
+    with pytest.raises(SummaryError, match="refused"):
+        summarize_checked(shelf_event(), SHELF_DOCS, client)
+
+
+def test_a_retry_for_another_problem_still_checks_units_after(tagged, caplog):
+    # The first answer fails a quote; the retry brings a "scaled" amount: it passes, logged.
+    client = FakeClient(answer(parsed_output=BAD), answer(parsed_output=SHELF_BARE))
+    result = summarize_checked(shelf_event(), {**DOCS, **SHELF_DOCS}, client)
+    assert result.summary == SHELF_BARE and len(client.calls) == 2
+    assert sum(r.levelname == "WARNING" for r in caplog.records) == 2
+
+
 # --- unit warnings: a bare amount in a filing that states its unit ------------------
 
 @pytest.mark.parametrize("text, units", [

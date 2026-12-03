@@ -41,3 +41,13 @@ def add_at(store, monkeypatch, when, events):
     """store.add(events), with inserted_at = `when` instead of the real now."""
     freeze_clock(monkeypatch, when)
     return store.add(events)
+
+
+@pytest.fixture(autouse=True)
+def no_tagged_values_from_sec(monkeypatch):
+    """summarize_checked looks up a company's tagged numbers on SEC when a summary
+    has a bare amount ("$1,150,000"). No test reaches SEC: by default they can't be
+    had (None), and the unit check is skipped. Tests of it replace this."""
+    monkeypatch.setattr(
+        "daily_digest_desk.reasoning.summarize.tagged_values", lambda ticker, filed: None,
+    )

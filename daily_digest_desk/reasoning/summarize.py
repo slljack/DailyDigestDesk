@@ -7,17 +7,22 @@ filing, so a made-up number can't reach the page.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
 from daily_digest_desk.forms import PROSPECTUS_FORMS, SCHEDULE_13D_FORMS
 from daily_digest_desk.ingestion.edgar_text import CUT_NOTE
+from daily_digest_desk.ingestion.xbrl_facts import tagged_values
 from daily_digest_desk.models import Event
+
+log = logging.getLogger(__name__)
 
 _NEW_YORK = ZoneInfo("America/New_York")
 
@@ -445,6 +450,95 @@ def _bare_amounts(text: str) -> list[tuple[str, Decimal]]:
     return found
 
 
+# What a company's latest annual or quarterly report (xbrl_facts.tagged_values)
+# says about a bare amount.
+UnitVerdict = Literal["confirmed", "scaled", "untagged"]
+# How much bigger a "scaled" amount is tagged, and the unit word that says so.
+SCALES = {1000: "thousand", 1_000_000: "million"}
+
+
+def unit_verdict(value: Decimal, tagged: set[Decimal]) -> tuple[UnitVerdict, int | None]:
+    """Whether a bare amount looks like it lost its unit, judged by the numbers
+    tagged in the company's latest annual or quarterly report (full size, without sign), and
+    for "scaled", how much bigger it's tagged (1,000 or 1,000,000; else None):
+
+    - "confirmed": the amount itself is tagged, so it's right as written. Checked
+      first: a correct amount isn't doubted because a bigger one also exists.
+    - "scaled": only 1,000 or 1,000,000 times it is tagged, so the filing likely
+      gave it in thousands or millions. CleanSpark's shelf "$1,150,000" of notes
+      its 10-K tags as 1,150,000,000. Thousands is tried first, being far more common.
+    - "untagged": neither, like a new deal the report came before.
+
+    "scaled" can be a coincidence with a round amount: AAOI's $30,000 fee times
+    1,000 is its $30,000,000 credit line. The retry note names the tagged number,
+    so the model can see that from the filing; see unit_problems.
+    """
+    if value in tagged:
+        return "confirmed", None
+    for scale in SCALES:
+        if value * scale in tagged:
+            return "scaled", scale
+    return "untagged", None
+
+
+@dataclass
+class Suspect:
+    """A bare amount the model wrote, where it wrote it, and its unit_verdict."""
+
+    place: str  # "summary", "bullet" or "key number"
+    index: int  # its position in summary.changes or summary.key_numbers; 0 for the summary
+    written: str  # as written: "$1,150,000"
+    value: Decimal  # 1150000
+    verdict: UnitVerdict
+    scale: int | None = None  # for "scaled": 1000 or 1_000_000
+
+    @property
+    def where(self) -> str:
+        """Its place for a problem or a log line, counted from 1 as check_summary
+        counts bullets: "bullet 2" for index 1, "key number 1" for index 0."""
+        return "summary" if self.place == "summary" else f"{self.place} {self.index + 1}"
+
+
+def unit_suspects(summary: Summary, tagged: set[Decimal]) -> list[Suspect]:
+    """Every bare amount in what the model wrote for the reader (the summary, each
+    bullet, each key number's number), with its unit_verdict. Every verdict, even
+    "confirmed": acting on them is the caller's job, and the eval counts them all.
+
+    Not the quotes: a quote is the filing's own words, so its bare amount is
+    copied, not the model's mistake. The shelf's "$1,150,000" reached the live
+    page in a bullet (v4), and CleanSpark's "$116,250" in a key number.
+    """
+    texts = [("summary", 0, summary.summary)]
+    texts += [("bullet", i, change) for i, change in enumerate(summary.changes)]
+    texts += [("key number", i, k.number) for i, k in enumerate(summary.key_numbers)]
+    return [
+        Suspect(place, index, written, value, *unit_verdict(value, tagged))
+        for place, index, text in texts
+        for written, value in _bare_amounts(text)
+    ]
+
+
+def unit_problems(suspects: list[Suspect]) -> list[str]:
+    """A problem for the retry note for each "scaled" amount, wherever it is.
+
+    It names the tagged number, so the model can judge from the filing whether
+    the amount is really in thousands (or a coincidence, like AAOI's fee). And it
+    says how to write the unit: after the same digits, "$1,150,000 thousand",
+    which still matches the quote. "$1.15 billion" would fail check_summary, since
+    the filing never writes 1,150,000,000.
+
+    One retry only: an amount still "scaled" after it passes, with a warning.
+    Told the tagged number, a model that keeps it most likely checked the filing
+    and found it's in dollars: a coincidence like AAOI's fee, not a mistake.
+    """
+    return [
+        f"{s.where}: {s.written!r} looks like an amount in {SCALES[s.scale]}s: the company's "
+        f"latest annual or quarterly report has {(s.value * s.scale).normalize():,f}. If it is, write the "
+        f"unit after the same digits ('{s.written} {SCALES[s.scale]}'); if not, or if unsure, leave it out."
+        for s in suspects if s.verdict == "scaled"
+    ]
+
+
 # How a filing states its unit: "(in thousands, except par value)", "($ in
 # millions)", "(in millions of U.S. dollars)", "shares, which are reflected in
 # thousands". Only after "in": "tens of thousands of users" states no unit.
@@ -754,6 +848,45 @@ def _retry_note(summary: Summary, problems: list[str]) -> str:
     )
 
 
+def checked_units(event: Event, summary: Summary, filed: date) -> list[Suspect]:
+    """unit_suspects for a summary, judged by its company's tagged numbers as of
+    the filing's date. Empty when it has no bare amount, so most summaries cost
+    no trip to SEC, or when the numbers can't be had (tagged_values logs why).
+    """
+    # With an empty set every bare amount is "untagged": this only asks "any?"
+    if event.ticker is None or not unit_suspects(summary, set()):
+        return []
+    tagged = tagged_values(event.ticker, filed)
+    if tagged is None:
+        return []
+    return unit_suspects(summary, tagged)
+
+
+def _log_units(event: Event, suspects: list[Suspect]) -> None:
+    """The final summary's bare amounts that weren't confirmed. "scaled" is a
+    warning: one the retry didn't fix, passed (unit_problems says why). "untagged"
+    is info, so it stays out of the launchd log: new deals are usually right."""
+    for s in suspects:
+        if s.verdict == "scaled":
+            log.warning(
+                "%s %s: %r still looks like an amount in %ss after the retry (its latest annual or "
+                "quarterly report has %s); passed", event.id, s.where, s.written, SCALES[s.scale],
+                f"{(s.value * s.scale).normalize():,f}",
+            )
+        elif s.verdict == "untagged":
+            log.info("%s %s: %r isn't in its company's latest annual or quarterly report", event.id, s.where, s.written)
+
+
+def _keep_first(
+    event: Event, first: SummaryResult, units: list[Suspect], why: str, input_tokens: int, output_tokens: int,
+) -> SummaryResult:
+    """The first answer, when its only problem was a "scaled" amount and the retry
+    failed: logged, as a "scaled" amount after a retry is, with both calls' tokens."""
+    log.warning("%s: the retry for a unit failed (%s); kept the first answer", event.id, why)
+    _log_units(event, units)
+    return SummaryResult(first.summary, first.model, input_tokens, output_tokens)
+
+
 def summarize_checked(event: Event, documents: dict[str, str], client) -> SummaryResult:
     """A Summary that passed check_summary, retrying once with the problems.
 
@@ -762,13 +895,23 @@ def summarize_checked(event: Event, documents: dict[str, str], client) -> Summar
     Raises SummaryError if a call gives no usable answer, or if the retry
     still fails the checks. A refusal or cut-off isn't retried: the API has
     already tried the fallback model, and the same filing would be cut off again.
+
+    A bare amount that looks like it lost "thousand" or "million" (checked_units)
+    is a problem for the retry too, but not after it: then it passes, logged.
+    And if that was the first answer's only problem and the retry fails, the
+    first answer is kept, logged: a maybe-missing unit (perhaps a coincidence,
+    like AAOI's fee) isn't worth losing an answer that passed every check.
     """
     # SEC's name for the company, saved at collection (None for older events): so
     # the 8 in "Hut 8" isn't read as a number. Both tries are checked the same way.
     company, filed = event.fields.get("company"), filed_date(event)
     first = summarize(event, documents, client)
-    problems = check_summary(first.summary, documents, company, filed)
+    units = checked_units(event, first.summary, filed)
+    # A "scaled" amount (likely missing "thousand") joins the retry with the rest.
+    checks_failed = check_summary(first.summary, documents, company, filed)
+    problems = checks_failed + unit_problems(units)
     if not problems:
+        _log_units(event, units)
         return first
 
     try:
@@ -776,14 +919,20 @@ def summarize_checked(event: Event, documents: dict[str, str], client) -> Summar
     except SummaryError as exc:
         exc.input_tokens += first.input_tokens
         exc.output_tokens += first.output_tokens
+        if not checks_failed:  # retried for a unit only: the first answer stands
+            return _keep_first(event, first, units, str(exc), exc.input_tokens, exc.output_tokens)
         raise
     input_tokens = first.input_tokens + second.input_tokens
     output_tokens = first.output_tokens + second.output_tokens
 
     problems = check_summary(second.summary, documents, company, filed)
+    if problems and not checks_failed:  # retried for a unit only: the first answer stands
+        return _keep_first(event, first, units, "; ".join(problems), input_tokens, output_tokens)
     if problems:
         raise SummaryError(
             f"Summary for {event.id} failed its checks twice: " + "; ".join(problems),
             input_tokens, output_tokens,
         )
+    # Not a failure: still "scaled" after the note passes, with a warning.
+    _log_units(event, checked_units(event, second.summary, filed))
     return SummaryResult(second.summary, second.model, input_tokens, output_tokens)
