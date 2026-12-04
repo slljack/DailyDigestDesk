@@ -925,12 +925,12 @@ def summarize_checked(event: Event, documents: dict[str, str], client) -> Summar
     input_tokens = first.input_tokens + second.input_tokens
     output_tokens = first.output_tokens + second.output_tokens
 
-    problems = check_summary(second.summary, documents, company, filed)
-    if problems and not checks_failed:  # retried for a unit only: the first answer stands
-        return _keep_first(event, first, units, "; ".join(problems), input_tokens, output_tokens)
-    if problems:
+    second_failed = check_summary(second.summary, documents, company, filed)
+    if second_failed and not checks_failed:  # retried for a unit only: the first answer stands
+        return _keep_first(event, first, units, "; ".join(second_failed), input_tokens, output_tokens)
+    if second_failed:
         raise SummaryError(
-            f"Summary for {event.id} failed its checks twice: " + "; ".join(problems),
+            f"Summary for {event.id} failed its checks twice: " + "; ".join(second_failed),
             input_tokens, output_tokens,
         )
     # Not a failure: still "scaled" after the note passes, with a warning.
