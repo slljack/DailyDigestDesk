@@ -1,6 +1,7 @@
 import json
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -272,6 +273,127 @@ def test_a_retry_is_counted(tmp_path):
     assert (row["input_tokens"], row["output_tokens"]) == (300, 16)  # both calls
     assert row["first_try_problems"] == BAD_PROBLEMS  # why it was retried
     assert row["rejected_answer"] == BAD.model_dump()  # what it was retried for
+    assert (row["kept_first"], row["second_try_problems"]) == (False, [])
+
+
+from test_summarize import (  # noqa: E402
+    SHELF_BARE, SHELF_DOCS, SHELF_FIXED, SHELF_QUOTE, SHELF_UNQUOTED, shelf_event, tagged,  # noqa: F401
+)
+from daily_digest_desk.reasoning.summary_eval import NO_ANSWER  # noqa: E402
+
+SHELF_FILING = (shelf_event(), list(SHELF_DOCS.items()))
+
+
+def retry_note(client):
+    """The <problems> lines summarize_checked sent with its retry."""
+    note = client.calls[1]["messages"][0]["content"].split("<problems>\n")[1].split("\n</problems>")[0]
+    return [line.removeprefix("- ") for line in note.splitlines()]
+
+
+def test_a_retry_for_a_unit_only_shows_the_unit_problems(tmp_path, tagged):
+    # The first answer passes check_summary: without its unit problems, the row
+    # would say it was retried for no reason.
+    client = FakeClient(answer(parsed_output=SHELF_BARE), answer(parsed_output=SHELF_FIXED))
+    run_eval([case("a")], tmp_path, client, load=lambda c: SHELF_FILING)
+    [row] = lines(tmp_path / "results.jsonl")
+    assert row["calls"] == 2
+    assert row["first_try_problems"] == retry_note(client)  # the reason that caused the retry
+    assert [p.split(":")[0] for p in row["first_try_problems"]] == ["summary", "key number 1"]
+    assert "'$1,150,000' looks like an amount in thousands" in row["first_try_problems"][0]
+    assert set(tagged.asked) == {("CLSK", date(2026, 11, 24))}  # the New York date, as the retry asked
+
+
+def test_check_problems_come_first_then_unit_problems(tmp_path, tagged):
+    both = summary("CleanSpark has $1,150,000 of notes due 2033.",  # 2033: in no quote
+                   [KeyNumber(number="$1,150,000", quote=SHELF_QUOTE, source="S-3ASR")])
+    client = FakeClient(answer(parsed_output=both), answer(parsed_output=SHELF_FIXED))
+    run_eval([case("a")], tmp_path, client, load=lambda c: SHELF_FILING)
+    [row] = lines(tmp_path / "results.jsonl")
+    assert row["first_try_problems"] == retry_note(client)
+    assert row["first_try_problems"][0] == "summary: '2033' is not in any quote"
+    assert [p.split(":")[0] for p in row["first_try_problems"][1:]] == ["summary", "key number 1"]
+
+
+def test_a_failed_summary_shows_its_unit_problems_too(tmp_path, tagged):
+    # Both answers fail; the first's unit problems were part of why it was retried.
+    both = summary("CleanSpark has $1,150,000 of notes due 2033.",
+                   [KeyNumber(number="$1,150,000", quote=SHELF_QUOTE, source="S-3ASR")])
+    client = FakeClient(answer(parsed_output=both), answer(parsed_output=both))
+    run_eval([case("a")], tmp_path, client, load=lambda c: SHELF_FILING)
+    [error] = lines(tmp_path / "errors.jsonl")
+    assert error["first_try_problems"] == retry_note(client)
+    assert len(error["first_try_problems"]) == 3
+
+
+SCALED = [
+    {"where": "summary", "written": "$1,150,000", "verdict": "scaled", "scale": 1000},
+    {"where": "key number 1", "written": "$1,150,000", "verdict": "scaled", "scale": 1000},
+]
+
+
+def test_a_fixed_unit_leaves_nothing_scaled(tmp_path, tagged):
+    client = FakeClient(answer(parsed_output=SHELF_BARE), answer(parsed_output=SHELF_FIXED))
+    run_eval([case("a")], tmp_path, client, load=lambda c: SHELF_FILING)
+    [row] = lines(tmp_path / "results.jsonl")
+    assert row["first_try_problems"]  # retried for a unit...
+    assert row["units"] == []  # ...and the final summary has no bare amount left
+
+
+def test_a_unit_still_bare_after_the_retry_is_recorded_as_scaled(tmp_path, tagged):
+    client = FakeClient(answer(parsed_output=SHELF_BARE), answer(parsed_output=SHELF_BARE))
+    run_eval([case("a")], tmp_path, client, load=lambda c: SHELF_FILING)
+    [row] = lines(tmp_path / "results.jsonl")
+    assert row["calls"] == 2
+    assert row["units"] == SCALED  # the note didn't work
+    assert set(tagged.asked) == {("CLSK", date(2026, 11, 24))}  # the New York date
+
+
+@pytest.mark.parametrize("values, verdict", [
+    ({Decimal("1150000")}, "confirmed"),  # tagged as written
+    (set(), "untagged"),
+])
+def test_bare_amounts_that_cause_no_retry_are_recorded_too(tmp_path, tagged, values, verdict):
+    tagged.values = values
+    run_eval([case("a")], tmp_path, FakeClient(answer(parsed_output=SHELF_BARE)), load=lambda c: SHELF_FILING)
+    [row] = lines(tmp_path / "results.jsonl")
+    assert row["calls"] == 1
+    assert row["units"] == [{**u, "verdict": verdict, "scale": None} for u in SCALED]
+
+
+def test_no_bare_amount_records_none_without_asking_sec(tmp_path, tagged):
+    run_eval([case("a")], tmp_path, FakeClient(answer(parsed_output=SHELF_FIXED)), load=lambda c: SHELF_FILING)
+    [row] = lines(tmp_path / "results.jsonl")
+    assert row["units"] == [] and tagged.asked == []
+
+
+def test_a_broken_retry_for_a_unit_keeps_the_first_and_says_why(tmp_path, tagged):
+    client = FakeClient(answer(parsed_output=SHELF_BARE), answer(parsed_output=SHELF_UNQUOTED))
+    run_eval([case("a")], tmp_path, client, load=lambda c: SHELF_FILING)
+    [row] = lines(tmp_path / "results.jsonl")
+    assert row["summary"] == SHELF_BARE.summary  # the first answer is the row
+    assert row["kept_first"] is True
+    assert row["second_try_problems"] == ["summary: '2033' is not in any quote"]
+    assert row["rejected_answer"] == SHELF_UNQUOTED.model_dump()  # the second, not the kept one
+
+
+@pytest.mark.parametrize("second", [None, SHELF_FIXED])  # no answer, or one that passes but was refused
+def test_a_refused_retry_for_a_unit_keeps_the_first(tmp_path, tagged, second):
+    client = FakeClient(answer(parsed_output=SHELF_BARE), answer("refusal", parsed_output=second))
+    run_eval([case("a")], tmp_path, client, load=lambda c: SHELF_FILING)
+    [row] = lines(tmp_path / "results.jsonl")
+    assert row["kept_first"] is True
+    assert row["second_try_problems"] == [NO_ANSWER]
+    assert row["rejected_answer"] == (second.model_dump() if second else None)
+
+
+def test_the_same_answer_again_is_the_second_not_the_first_kept(tmp_path, tagged):
+    # The retry gave the first answer word for word (a new object, as from the
+    # API); it passed, so the second was used: equal, but not the first kept.
+    client = FakeClient(answer(parsed_output=SHELF_BARE), answer(parsed_output=SHELF_BARE.model_copy()))
+    run_eval([case("a")], tmp_path, client, load=lambda c: SHELF_FILING)
+    [row] = lines(tmp_path / "results.jsonl")
+    assert (row["calls"], row["kept_first"], row["second_try_problems"]) == (2, False, [])
+    assert row["rejected_answer"] == SHELF_BARE.model_dump()  # the first
 
 
 def test_no_retry_means_no_first_try_problems(tmp_path):
@@ -279,6 +401,7 @@ def test_no_retry_means_no_first_try_problems(tmp_path):
     [row] = lines(tmp_path / "results.jsonl")
     assert row["first_try_problems"] == []
     assert row["rejected_answer"] is None
+    assert (row["kept_first"], row["second_try_problems"]) == (False, [])
     assert row["unit_warnings"] == []  # DOCS states no unit
 
 
@@ -465,6 +588,17 @@ def test_the_cases_note_and_a_retry_are_shown(tmp_path):
     assert "*First try failed:* 8-K: quote not found: 'x'" in section
     assert "2 calls" in section
     assert "Unit warning" not in section  # a row from before unit warnings has none
+    assert "Second try failed" not in section  # a row from before Dec 3 has none
+
+
+def test_a_kept_first_answer_is_shown_with_why_the_second_failed(tmp_path):
+    write_results(tmp_path, result_row(
+        "a", calls=2, first_try_problems=["summary: '$1,150,000' looks like an amount in thousands"],
+        kept_first=True, second_try_problems=["summary: '2033' is not in any quote"],
+    ))
+    write_sheet([case("a")], tmp_path)
+    section = sections((tmp_path / "grading.md").read_text(encoding="utf-8"))["a"]
+    assert "*Second try failed, first kept:* summary: '2033' is not in any quote" in section
 
 
 def test_a_unit_warning_is_shown(tmp_path):
@@ -730,8 +864,9 @@ def test_first_try_problems_use_the_company_name_like_the_retry_did():
         number="1,517,367", source="SCHEDULE 13D/A",
         quote="The Reporting Person received 1,517,367 shares of Common Stock.")])
     counting = SimpleNamespace(calls=2, answers=[first, None])
-    assert first_try_problems(counting, docs, "Hut 8 Corp.") == ["summary: '2,000,000' is not in any quote"]
-    assert first_try_problems(counting, docs) == [
+    hut = event().model_copy(update={"fields": {"company": "Hut 8 Corp."}})
+    assert first_try_problems(counting, docs, hut) == ["summary: '2,000,000' is not in any quote"]
+    assert first_try_problems(counting, docs, event()) == [
         "summary: '2,000,000' is not in any quote", "summary: '8' is not in any quote",
     ]
 
@@ -746,4 +881,5 @@ def test_first_try_problems_use_the_filing_date_like_the_retry_did():
     first = Summary(summary="Filed November 13, 2026: revenue was $58.0 billion.", key_numbers=[KeyNumber(
         number="$57.0 billion", source="8-K", quote="Revenue was $57.0 billion.")])
     counting = SimpleNamespace(calls=2, answers=[first, None])
-    assert first_try_problems(counting, docs, filed=date(2026, 11, 13)) == ["summary: '58.0' is not in any quote"]
+    nov_13 = event(occurred_at=datetime(2026, 11, 13, 21, 30, tzinfo=timezone.utc))  # 4:30pm in New York
+    assert first_try_problems(counting, docs, nov_13) == ["summary: '58.0' is not in any quote"]

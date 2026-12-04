@@ -40,7 +40,7 @@ import time
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -49,8 +49,8 @@ from daily_digest_desk.ingestion.edgar_events import filing_to_event
 from daily_digest_desk.ingestion.edgar_text import MAX_CHARS, fetch_filing_documents, trim_documents
 from daily_digest_desk.models import Event
 from daily_digest_desk.reasoning.summarize import (
-    EFFORT, MODEL, PROMPT_VERSION, KeyNumber, SummaryError, _normalize, check_summary, dollars, filed_date,
-    summarize_checked, unit_warnings,
+    EFFORT, MODEL, PROMPT_VERSION, KeyNumber, Summary, SummaryError, _normalize, check_summary, checked_units,
+    dollars, filed_date, summarize_checked, unit_problems, unit_warnings,
 )
 
 EVAL_DIR = Path(__file__).resolve().parents[2] / "evals" / "summaries"
@@ -149,6 +149,9 @@ def load_filing(
 
 # --- Running the summaries ----------------------------------------------------------
 
+NO_ANSWER = "no usable answer (refused or cut off)"
+
+
 class CountingClient:
     """Wraps an anthropic client, counting its calls and keeping each answer.
     summarize_checked only returns the final summary; 2 calls means it needed
@@ -168,17 +171,53 @@ class CountingClient:
         self.beta = SimpleNamespace(messages=SimpleNamespace(parse=parse))
 
 
-def first_try_problems(
-    counting: CountingClient, documents: dict[str, str], company: str | None = None,
-    filed: date | None = None,
-) -> list[str]:
-    """Why the first answer was retried: the code checks' problems with it, or []
-    when there was no retry. The checks run again on the answer the API already
-    gave, so this costs nothing. `company` as summarize_checked passes it, so the
-    reason shown is the one that caused the retry."""
+def first_try_problems(counting: CountingClient, documents: dict[str, str], event: Event) -> list[str]:
+    """Why the first answer was retried, or [] when there was no retry: the same
+    list summarize_checked built, the code checks' problems and then any amount
+    that looks like it lost its unit (unit_problems). Without the second part, a
+    retry for a unit only would show no reason at all.
+
+    Worked out again from the answer the API already gave, with the company name
+    and filing date as summarize_checked takes them from the event, so the reason
+    shown is the one that caused the retry. Costs nothing: the tagged numbers are
+    free from SEC, and saved by the retry's own check (data/xbrl)."""
     if counting.calls < 2 or counting.answers[0] is None:
         return []
-    return check_summary(counting.answers[0], documents, company, filed)
+    first, filed = counting.answers[0], filed_date(event)
+    return (
+        check_summary(first, documents, event.fields.get("company"), filed)
+        + unit_problems(checked_units(event, first, filed))
+    )
+
+
+def final_units(summary: Summary, event: Event) -> list[dict]:
+    """Each bare amount in the final summary with its unit_verdict, for counting
+    what a retry for a unit did: with a unit problem in first_try_problems, no
+    "scaled" here means it was fixed or left out; a "scaled" one means the note
+    didn't work. "confirmed" and "untagged" are fine, and recorded to count too.
+
+    [] also when the tagged numbers couldn't be had (SEC down): checked_units
+    can't tell that apart, and the log says so. Costs nothing: summarize_checked
+    already checked this summary, so its numbers are saved in data/xbrl.
+    """
+    return [
+        {"where": s.where, "written": s.written, "verdict": s.verdict, "scale": s.scale}
+        for s in checked_units(event, summary, filed_date(event))
+    ]
+
+
+def second_try_problems(counting: CountingClient, documents: dict[str, str], event: Event) -> list[str]:
+    """Why the second answer was thrown away, for a row whose first answer was
+    kept (retried for a unit only, then the retry failed; see _keep_first).
+
+    Only check_summary, as summarize_checked judged the second answer: a unit
+    problem never rejects one. If it passes those checks, it was thrown away for
+    being refused or cut off; so is a refusal with no answer at all (None).
+    """
+    second = counting.answers[1]
+    if second is None:
+        return [NO_ANSWER]
+    return check_summary(second, documents, event.fields.get("company"), filed_date(event)) or [NO_ANSWER]
 
 
 def is_bare_quote(key_number: KeyNumber) -> bool:
@@ -272,7 +311,7 @@ def run_eval(
             report.failed.append(case.id)
             _append(errors, {
                 "id": case.id, "error": str(exc), "kind": "summary",
-                "first_try_problems": first_try_problems(counting, documents, event.fields.get("company"), filed_date(event)),
+                "first_try_problems": first_try_problems(counting, documents, event),
                 # What the model wrote each time (None: no answer, like a refusal),
                 # so a rejection can be judged: a real mistake, or a checker gap?
                 "answers": [a.model_dump() if a else None for a in counting.answers],
@@ -293,6 +332,10 @@ def run_eval(
         report.dollars += cost
         report.done.append(case.id)
         summary = result.summary
+        # Which answer summarize_checked returned: `is`, not ==, since a retry can
+        # give the same answer word for word, and then the second one was used.
+        kept_first = counting.calls > 1 and summary is counting.answers[0]
+        rejected = counting.answers[1] if kept_first else counting.answers[0] if counting.calls > 1 else None
         _append(results, {
             "id": case.id, "tags": case.tags, "ticker": case.ticker, "form": case.form,
             "title": event.title, "url": event.url,
@@ -301,16 +344,18 @@ def run_eval(
             "changes": list(summary.changes),  # the "key detail" bullets (prompt v3)
             "model": result.model,  # the fallback model's name, if it answered instead
             "calls": counting.calls, "retried": counting.calls > 1,
-            "first_try_problems": first_try_problems(counting, documents, event.fields.get("company"), filed_date(event)),
-            # What the model wrote the first time, if it was retried: the problems
-            # above can then be read in context. The final answer is the row itself.
-            "rejected_answer": (
-                counting.answers[0].model_dump()
-                if counting.calls > 1 and counting.answers[0] is not None else None
-            ),
+            "first_try_problems": first_try_problems(counting, documents, event),
+            # Retried for a unit only, and the retry failed: the first answer is the row.
+            "kept_first": kept_first,
+            "second_try_problems": second_try_problems(counting, documents, event) if kept_first else [],
+            # The answer that wasn't used, if it was retried: the first, or the second
+            # when the first was kept. The answer used is the row itself.
+            "rejected_answer": rejected.model_dump() if rejected is not None else None,
             # A bare amount in a filing that states its unit: maybe a real mistake,
             # maybe a real dollar amount. Recorded to measure which, not checked.
             "unit_warnings": unit_warnings(summary, documents),
+            # Its bare amounts, judged by the tagged numbers: what a retry for a unit did.
+            "units": final_units(summary, event),
             "words": len(summary.summary.split()),
             "key_number_count": len(summary.key_numbers),
             "bare_quotes": sum(is_bare_quote(k) for k in summary.key_numbers),
@@ -403,6 +448,10 @@ def _sheet_section(row: dict, case: Case | None) -> str:
     for problem in row.get("first_try_problems", []):
         parts.append(f"*First try failed:* {_one_line(problem)}")
     if row.get("first_try_problems"):
+        parts.append("")
+    for problem in row.get("second_try_problems", []):  # rows from before Dec 3, 2026 have none
+        parts.append(f"*Second try failed, first kept:* {_one_line(problem)}")
+    if row.get("second_try_problems"):
         parts.append("")
     for warning in row.get("unit_warnings", []):  # rows from before Nov 28, 2026 have none
         parts.append(f"*Unit warning:* {_one_line(warning)}")
